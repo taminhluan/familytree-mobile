@@ -21,7 +21,8 @@ interface RecordedCall {
 
 interface MockReply {
   status?: number;
-  body: unknown;
+  body?: unknown;
+  rawText?: string;
 }
 
 function createFetchMock(reply: (call: RecordedCall) => MockReply): {
@@ -37,12 +38,13 @@ function createFetchMock(reply: (call: RecordedCall) => MockReply): {
       body: typeof init?.body === 'string' ? init.body : undefined,
     };
     calls.push(call);
-    const { status = 200, body } = reply(call);
+    const { status = 200, body, rawText } = reply(call);
+    const textValue = rawText !== undefined ? rawText : body === undefined ? '' : JSON.stringify(body);
     return {
       ok: status >= 200 && status < 300,
       status,
-      json: async () => body,
-      text: async () => (body === undefined ? '' : JSON.stringify(body)),
+      json: async () => (rawText !== undefined ? JSON.parse(rawText) : body),
+      text: async () => textValue,
     } as unknown as Response;
   };
   return { calls, fetchImpl };
@@ -195,6 +197,49 @@ describe('honoClient', () => {
     const client = createHonoClient({ getJwt: () => 'jwt-geoadmin', fetchImpl });
 
     await expect(client.get('/api/persons')).rejects.toMatchObject({ status: 403, message: 'forbidden' });
+  });
+
+  it('maps non-JSON 502 HTML responses to HonoApiError instead of SyntaxError', async () => {
+    const { fetchImpl } = createFetchMock(() => ({
+      status: 502,
+      rawText: '<html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>',
+    }));
+    const client = createHonoClient({ getJwt: () => 'jwt-geoadmin', fetchImpl });
+
+    const error = await client.get('/api/family-trees').catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(HonoApiError);
+    expect(error).toMatchObject({
+      status: 502,
+      message: 'FamilyTree backend lỗi HTTP 502',
+    });
+  });
+
+  it('extracts nested { error: { message } } objects without producing [object Object]', async () => {
+    const { fetchImpl } = createFetchMock(() => ({
+      status: 422,
+      body: { error: { code: 'VALIDATION_ERROR', message: 'Invalid birth year' } },
+    }));
+    const client = createHonoClient({ getJwt: () => 'jwt-geoadmin', fetchImpl });
+
+    await expect(client.post('/api/persons', { firstName: 'An' })).rejects.toMatchObject({
+      name: 'HonoApiError',
+      status: 422,
+      message: 'Invalid birth year',
+    });
+  });
+
+  it('falls back to HTTP status message when { error } object has no message field', async () => {
+    const { fetchImpl } = createFetchMock(() => ({
+      status: 500,
+      body: { error: { code: 'INTERNAL_FAILURE' } },
+    }));
+    const client = createHonoClient({ getJwt: () => 'jwt-geoadmin', fetchImpl });
+
+    await expect(client.get('/api/family-trees')).rejects.toMatchObject({
+      name: 'HonoApiError',
+      status: 500,
+      message: 'FamilyTree backend lỗi HTTP 500',
+    });
   });
 
   it('keeps login on geoadmin_strapi and business calls on the Hono backend', async () => {

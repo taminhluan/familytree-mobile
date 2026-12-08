@@ -39,6 +39,37 @@ export interface HonoClient {
   delete<T>(path: string): Promise<T>;
 }
 
+function parseJsonSafely(text: string): { ok: true; value: unknown } | { ok: false } {
+  if (text.length === 0) {
+    return { ok: true, value: null };
+  }
+  try {
+    return { ok: true, value: JSON.parse(text) as unknown };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function extractErrorMessage(payload: unknown, fallback: string): string {
+  if (payload && typeof payload === 'object') {
+    const record = payload as Record<string, unknown>;
+    const err = record.error;
+    if (typeof err === 'string' && err.trim().length > 0) {
+      return err;
+    }
+    if (err && typeof err === 'object') {
+      const nestedMessage = (err as Record<string, unknown>).message;
+      if (typeof nestedMessage === 'string' && nestedMessage.trim().length > 0) {
+        return nestedMessage;
+      }
+    }
+    if (typeof record.message === 'string' && record.message.trim().length > 0) {
+      return record.message;
+    }
+  }
+  return fallback;
+}
+
 /**
  * Build a client that always sends `Authorization: Bearer <geoadmin_jwt>` to the
  * FamilyTree Hono backend. Authentication itself never goes through this client:
@@ -71,14 +102,19 @@ export function createHonoClient(config: HonoClientConfig): HonoClient {
 
     const response = await fetchImpl(joinUrl(resolveBaseUrl(), path), init);
     const text = await response.text();
-    const payload = text.length > 0 ? (JSON.parse(text) as unknown) : null;
+    const parsed = parseJsonSafely(text);
+    const payload = parsed.ok ? parsed.value : null;
 
     if (!response.ok) {
-      const message =
-        payload && typeof payload === 'object' && 'error' in payload
-          ? String((payload as { error: unknown }).error)
-          : `FamilyTree backend lỗi HTTP ${response.status}`;
+      const message = extractErrorMessage(payload, `FamilyTree backend lỗi HTTP ${response.status}`);
       throw new HonoApiError(message, response.status);
+    }
+
+    if (!parsed.ok) {
+      throw new HonoApiError(
+        `FamilyTree backend trả về dữ liệu không hợp lệ (HTTP ${response.status})`,
+        response.status,
+      );
     }
 
     return payload as T;
